@@ -8,7 +8,7 @@ ext_modules = [
         include_dirs=[pybind11.get_include()],
         language="c++",
         libraries=["ws2_32"],
-        extra_compile_args=["-O3", "-std=c++17"],
+        extra_compile_args=["-O3", "-std=c++20"],
         extra_link_args=["-static", "-static-libgcc", "-static-libstdc++"],
     ),
 ]

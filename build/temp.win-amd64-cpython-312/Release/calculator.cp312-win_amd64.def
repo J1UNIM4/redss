@@ -1,3 +1,0 @@
-LIBRARY calculator.cp312-win_amd64.pyd
-EXPORTS
-PyInit_calculator

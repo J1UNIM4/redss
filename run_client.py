@@ -1,5 +1,4 @@
 import os
-import time
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -10,14 +9,13 @@ import numpy as np
 import pandas as pd
 import fl_client
 
+
 class MulticlassClassifier(nn.Module):
     def __init__(self, dims: list[int]):
-        super(MulticlassClassifier, self).__init__()
-        # Shared dynamic backbone synchronized with the server via weight cubes
+        super().__init__()
         self.layers = nn.ModuleList([
             nn.Linear(dims[i], dims[i + 1]) for i in range(len(dims) - 1)
         ])
-        # Local-only training heads (never packed or sent to the server)
         last_dim = dims[-1]
         num_classes = dims[-1]
         self.class_logits = nn.Linear(last_dim, num_classes)
@@ -33,16 +31,16 @@ class MulticlassClassifier(nn.Module):
         log_vars = self.class_log_vars(features)
         return logits, log_vars
 
+
 def pack_cube(model: MulticlassClassifier) -> np.ndarray:
-    # Packs ONLY model.layers so cube size matches server's ARCH_DIMS
     parts = []
     for layer in model.layers:
         parts.append(layer.weight.detach().cpu().numpy().astype("<f4").ravel())
         parts.append(layer.bias.detach().cpu().numpy().astype("<f4").ravel())
     return np.concatenate(parts)
 
+
 def unpack_cube(model: MulticlassClassifier, flat_cube: np.ndarray):
-    # Updates ONLY model.layers from server's averaged cube
     pos = 0
     with torch.no_grad():
         for layer in model.layers:
@@ -57,90 +55,151 @@ def unpack_cube(model: MulticlassClassifier, flat_cube: np.ndarray):
             layer.weight.copy_(torch.from_numpy(W))
             layer.bias.copy_(torch.from_numpy(b))
 
+
+def prompt_master_hyperparameters() -> dict:
+    print("\n--- Configure Federation Hyperparameters ---")
+    while True:
+        try:
+            num_min_clients = int(input("Enter num_min_clients (e.g., 3): ").strip())
+            if num_min_clients < 1:
+                raise ValueError("num_min_clients must be at least 1.")
+
+            num_layers = int(input("Enter num_layers (e.g., 4): ").strip())
+            if num_layers < 2:
+                raise ValueError("num_layers must be at least 2 (input + output).")
+
+            raw_layers = input(f"Enter {num_layers} layer sizes separated by spaces (e.g., 9 16 16 2): ").strip()
+            arch_dims = [int(v) for v in raw_layers.split()]
+            if len(arch_dims) != num_layers:
+                raise ValueError(f"Expected {num_layers} numbers, got {len(arch_dims)}.")
+
+            num_epochs = int(input("Enter num_epochs (e.g., 5): ").strip())
+            if num_epochs < 1:
+                raise ValueError("num_epochs must be at least 1.")
+
+            batch_size = int(input("Enter batch_size (e.g., 2): ").strip())
+            if batch_size < 1:
+                raise ValueError("batch_size must be at least 1.")
+
+            csv_path = input("Enter dataset filename (e.g., dataset_diabetes.csv): ").strip()
+            if not csv_path:
+                csv_path = "dataset_diabetes.csv"
+
+            return {
+                "num_clients": num_min_clients,
+                "arch_dims": arch_dims,
+                "num_epochs": num_epochs,
+                "max_batches": 0,
+                "batch_size": batch_size,
+                "learning_rate": 0.001,
+                "csv_path": csv_path,
+            }
+        except ValueError as err:
+            print(f"[Input Error] {err} Please try again.\n")
+
+
+def load_full_dataset(cfg: dict) -> tuple[np.ndarray, np.ndarray]:
+    input_dim = cfg["arch_dims"][0]
+    num_classes = cfg["arch_dims"][-1]
+    csv_path = cfg["csv_path"]
+
+    if os.path.exists(csv_path):
+        df = pd.read_csv(csv_path, header=None, skiprows=1)
+        df = df.sample(frac=1.0, random_state=42).reset_index(drop=True)
+        X_np = df.iloc[:, :input_dim].values.astype("<f4")
+        y_np = df.iloc[:, -1].values.astype("<i8")
+        print(f"[Master] Loaded {len(df)} rows ({input_dim} features) from '{csv_path}'")
+        return X_np, y_np
+
+    num_samples = 1200
+    rng = np.random.default_rng(42)
+    X_np = rng.standard_normal((num_samples, input_dim)).astype("<f4")
+    y_np = rng.integers(0, num_classes, size=(num_samples,), dtype="<i8")
+    print(f"[Master] '{csv_path}' not found; generated {num_samples} synthetic samples ({input_dim} features).")
+    return X_np, y_np
+
+
 def wait_for_server_cube():
     while True:
-        H, _, cube = fl_client.poll_msg()
+        H, payload = fl_client.wait_msg(200)
         if H in ("A", "L"):
-            return H, cube
-        time.sleep(0.01)
+            return H, payload
 
-# --- 1. Connect to FL Server & Receive Architecture ('S') and Start Signal ('T') ---
+
+# --- 1. Connect to FL Server & Negotiate Role ---
 if not fl_client.connect_client("127.0.0.1", 8080):
     raise SystemExit("Could not connect to FL server.")
 
-arch_dims = None
+dist_data = None
 started = False
-while not (arch_dims is not None and started):
-    H, msg_dims, _ = fl_client.poll_msg()
-    if H == "S":
-        arch_dims = msg_dims
-        print(f"[Client] Received architecture 'S': {arch_dims}")
-    elif H == "T":
-        started = True
-        print("[Client] Received start signal 'T'")
-    time.sleep(0.02)
-
-input_dim = arch_dims[0]
-num_classes = arch_dims[-1]
-batch_size = 50
-num_epochs = 5
-max_batches = 2
-
-# --- 2. Load Dataset (falls back to synthetic data if CSV path is missing locally) ---
-import sys
-
-# Usage: python run_client.py 0   (or 1, or 2)
-client_id = int(sys.argv[1]) if len(sys.argv) > 1 else 0
-num_clients = 3
-
-# --- 2. Load Dataset & Slice Partition for This Client ---
-csv_path = "Dataset of Diabetes .csv"
-if os.path.exists(csv_path):
-    df = pd.read_csv(csv_path, header=None, skiprows=1)
-    # Deterministic shuffle before partitioning so classes are balanced across clients
-    df = df.sample(frac=1.0, random_state=42).reset_index(drop=True)
-    
-    # Split rows evenly into num_clients chunks
-    chunks = np.array_split(df, num_clients)
-    client_df = chunks[client_id]
-    print(f"[Client {client_id}] Loaded {len(client_df)} rows (out of {len(df)} total)")
-
-    X_np = client_df.iloc[:, :input_dim].values.astype(np.float32)
-    labels_np = client_df.iloc[:, -1].values.astype(np.int64)
-    X = torch.tensor(X_np)
-    y = F.one_hot(torch.tensor(labels_np), num_classes=num_classes).float()
-else:
-    num_samples = 1000
-    X = torch.randn(num_samples, input_dim)
-    active_indices = torch.randint(0, num_classes, (num_samples,))
-    y = F.one_hot(active_indices, num_classes=num_classes).float()
-
-dataset = TensorDataset(X, y)
-train_size = int(0.8 * len(dataset))
-test_size = len(dataset) - train_size
-train_dataset, test_dataset = random_split(dataset, [train_size, test_size])
-
-train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
-test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
-
-# --- 3. Initialize Model from Server Architecture ---
-model = MulticlassClassifier(arch_dims)
-criterion = nn.CrossEntropyLoss()
-optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
-
-train_tracker, test_tracker, accuracy_tracker = [], [], []
-training_finished = False
 
 try:
-    # --- 4. Federated Training Loop (5 Epochs, 2 Batches per Epoch) ---
+    while not (dist_data is not None and started):
+        H, payload = fl_client.wait_msg(200)
+        if H == "R":
+            print(f"\n[Server Rejected Connection] {payload}")
+            raise SystemExit(0)
+        elif H == "M":
+            print(f"\n[Server Notice]\n{payload}")
+            master_cfg = prompt_master_hyperparameters()
+            X_full, y_full = load_full_dataset(master_cfg)
+            print("[Master] Sending hyperparameters and dataset ('C') to server...")
+            fl_client.send_config_and_data(
+                num_clients=master_cfg["num_clients"],
+                arch_dims=master_cfg["arch_dims"],
+                num_epochs=master_cfg["num_epochs"],
+                max_batches=master_cfg["max_batches"],
+                batch_size=master_cfg["batch_size"],
+                learning_rate=master_cfg["learning_rate"],
+                X=X_full,
+                y=y_full,
+            )
+        elif H == "S":
+            print(f"\n[Server Notice] {payload}")
+        elif H == "D":
+            dist_data = payload
+            print(f"[Client] Received distributed dataset 'D': {len(dist_data['X'])} samples, "
+                  f"config={dist_data['config']}")
+        elif H == "T":
+            started = True
+            print("[Client] Received start signal 'T'")
+
+    cfg = dist_data["config"]
+    arch_dims = cfg["arch_dims"]
+    num_classes = arch_dims[-1]
+    batch_size = cfg["batch_size"]
+    num_epochs = cfg["num_epochs"]
+    max_batches = cfg["max_batches"]
+    lr = cfg["learning_rate"]
+
+    # --- 2. Build Local DataLoaders from Server-Assigned Partition ---
+    X = torch.from_numpy(dist_data["X"].copy())
+    y = F.one_hot(torch.from_numpy(dist_data["y"].copy()), num_classes=num_classes).float()
+
+    dataset = TensorDataset(X, y)
+    train_size = int(0.8 * len(dataset))
+    test_size = len(dataset) - train_size
+    train_dataset, test_dataset = random_split(dataset, [train_size, test_size])
+
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+    test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
+
+    # --- 3. Initialize Model from Master Architecture ---
+    model = MulticlassClassifier(arch_dims)
+    criterion = nn.CrossEntropyLoss()
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+
+    train_tracker, test_tracker, accuracy_tracker = [], [], []
+    training_finished = False
+
+    # --- 4. Federated Training Loop ---
     for epoch in range(num_epochs):
         model.train()
         epoch_loss = 0.0
         batches_run = 0
 
-        # Run all batches (2 backpropagations) for this epoch
         for batch_idx, (batch_x, batch_y) in enumerate(train_loader):
-            if batch_idx >= max_batches:
+            if max_batches > 0 and batch_idx >= max_batches:
                 break
 
             optimizer.zero_grad()
@@ -152,13 +211,10 @@ try:
             epoch_loss += loss.item()
             batches_run += 1
 
-        # After the batch loop finishes, send ONLY model.layers ('W', or 'L' on the final epoch)
         is_last_epoch = (epoch == num_epochs - 1)
         send_header = "L" if is_last_epoch else "W"
-
         fl_client.send_cube(send_header, pack_cube(model))
 
-        # Wait for server's averaged cube ('A' or final 'L') before next epoch / finish
         reply_H, avg_cube = wait_for_server_cube()
         unpack_cube(model, avg_cube)
         print(f"[Epoch {epoch+1}/{num_epochs} | {batches_run} batches done] "
@@ -167,17 +223,14 @@ try:
         if reply_H == "L":
             training_finished = True
 
-        train_tracker.append(epoch_loss / batches_run)
+        train_tracker.append(epoch_loss / max(batches_run, 1))
         print(f"Epoch {epoch+1}/{num_epochs}, Loss: {train_tracker[-1]:.4f} | ", end="")
 
-        # Evaluation on test set
         model.eval()
         test_loss = 0.0
         total = 0
         num_correct = 0
-        y_true = []
-        y_pred = []
-        log_vars_all = []
+        y_true, y_pred = [], []
 
         with torch.no_grad():
             for batch_x, batch_y in test_loader:
@@ -192,10 +245,9 @@ try:
 
                 y_true.extend(targets.tolist())
                 y_pred.extend(predictions.tolist())
-                log_vars_all.append(log_vars)
 
-        test_tracker.append(test_loss / len(test_loader))
-        accuracy_tracker.append(num_correct / total)
+        test_tracker.append(test_loss / max(len(test_loader), 1))
+        accuracy_tracker.append(num_correct / max(total, 1))
         print(f"Test loss: {test_tracker[-1]:.4f} | Accuracy: {accuracy_tracker[-1]:.4f}")
 
         if training_finished:
